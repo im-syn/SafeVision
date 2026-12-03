@@ -2,6 +2,7 @@
 # Builds two exes in one folder: SafeVisionBatch.exe (GUI, PyQt5) and
 # SafeVisionEngine.exe (runs the detection scripts; onnxruntime/OpenCV, no Qt).
 from pathlib import Path
+from PyInstaller.utils.hooks import collect_all
 
 root = Path(SPECPATH)
 scripts = ["main.py", "video.py", "safeVisionCLI.py", "age_gender_detector.py",
@@ -11,12 +12,17 @@ for folder in ("Models", "rule_templates", "settings"):
     if (root / folder).exists():
         datas.append((str(root / folder), folder))
 
+# Bundle OpenCV completely (native module, bootstrap files, Haar cascade data) so
+# cv2.CascadeClassifier etc. work inside the frozen engine.
+cv2_datas, cv2_binaries, cv2_hidden = collect_all("cv2")
+
 engine = Analysis(
     ["engine_runner.py"],
     pathex=[str(root)],
-    datas=datas,
+    datas=datas + cv2_datas,
+    binaries=cv2_binaries,
     hiddenimports=["cv2", "numpy", "onnx", "onnxruntime", "PIL", "tqdm", "colorama", "ffmpeg",
-                   "age_gender_detector", "object_detector", "safevision_utils", "marker_export"],
+                   "age_gender_detector", "object_detector", "safevision_utils", "marker_export"] + cv2_hidden,
     excludes=["tkinter", "PyQt5"],
 )
 gui = Analysis(

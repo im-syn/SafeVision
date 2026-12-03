@@ -50,7 +50,7 @@ jobs:
           $int = "$root\dist\SafeVisionBatch\_internal"
           if (-not (Test-Path $int)) { $int = "$root\dist\SafeVisionBatch" }
           python -c "import numpy,cv2; cv2.imwrite(r'$root\smoke.jpg',(numpy.random.rand(240,320,3)*255).astype('uint8'))"
-          Set-Content -Path "$root\diag.py" -Value "import sys, numpy, cv2, onnxruntime, onnx; print('imports ok', onnxruntime.__version__, onnxruntime.get_available_providers(), flush=True)"
+          Set-Content -Path "$root\diag.py" -Value "import sys, numpy, cv2, onnxruntime, onnx; assert hasattr(cv2, 'CascadeClassifier'), 'cv2 incomplete'; print('imports ok', onnxruntime.__version__, onnxruntime.get_available_providers(), flush=True)"
           $p = Start-Process $exe -ArgumentList "$root\diag.py" -Wait -PassThru -NoNewWindow -RedirectStandardOutput diag.log -RedirectStandardError diag.err
           Get-Content diag.log; Get-Content diag.err
           if ($p.ExitCode -ne 0) { throw "import diagnostic failed (exit $($p.ExitCode))" }
