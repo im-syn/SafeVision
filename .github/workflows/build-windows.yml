@@ -11,6 +11,9 @@ on:
     tags: ["v*"]
     branches: [windows-exe-build]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -66,3 +69,11 @@ jobs:
         with:
           name: SafeVisionBatch-Windows
           path: SafeVisionBatch-Windows.zip
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "build-$env:GITHUB_RUN_NUMBER" }
+          $notes = "Windows build of the SafeVision batch folder scan GUI (commit $($env:GITHUB_SHA.Substring(0,7))). Unzip and run SafeVisionBatch.exe; keep SafeVisionEngine.exe beside it. Includes the Apache-2.0 age/gender model when the build bundled it (see Models/README.md)."
+          gh release create $tag SafeVisionBatch-Windows.zip --title "SafeVision Batch GUI $tag" --notes $notes --target $env:GITHUB_SHA --prerelease:($env:GITHUB_REF_TYPE -ne "tag")
