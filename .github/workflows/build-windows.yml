@@ -62,6 +62,18 @@ jobs:
           $p = Start-Process $exe -ArgumentList "$int\safeVisionCLI.py","process","$root\smoke.jpg","-o","$root\smoke_out.jpg","--detectors",$det -Wait -PassThru -NoNewWindow -RedirectStandardOutput smoke.log -RedirectStandardError smoke.err
           Get-Content smoke.log; Get-Content smoke.err
           if ($p.ExitCode -ne 0 -or -not (Test-Path "$root\smoke_out.jpg")) { throw "smoke test failed (exit $($p.ExitCode))" }
+          # Review mode: analyze must print detections and write nothing; render must write one file.
+          Remove-Item "$root\Logs" -Recurse -Force -ErrorAction SilentlyContinue
+          $before = (Get-ChildItem $int -Recurse -File | Measure-Object).Count
+          $p = Start-Process $exe -ArgumentList "$int\review_engine.py","analyze","-i","$root\smoke.jpg","--detectors",$det -Wait -PassThru -NoNewWindow -RedirectStandardOutput an.log -RedirectStandardError an.err
+          Get-Content an.log; Get-Content an.err
+          if ($p.ExitCode -ne 0 -or -not (Select-String -Path an.log -Pattern "@@SV_RESULT_BEGIN@@" -Quiet)) { throw "review analyze failed (exit $($p.ExitCode))" }
+          $after = (Get-ChildItem $int -Recurse -File | Measure-Object).Count
+          if ($after -ne $before) { throw "review analyze wrote files ($before -> $after)" }
+          @{ input = "$root\smoke.jpg"; output = "$root\review_out\smoke_blur.png"; regions = @(,@(10,10,80,60)); style = "blur"; blur_strength = 31 } | ConvertTo-Json -Depth 4 | Set-Content "$root\spec.json"
+          $p = Start-Process $exe -ArgumentList "$int\review_engine.py","render","$root\spec.json" -Wait -PassThru -NoNewWindow -RedirectStandardOutput rn.log -RedirectStandardError rn.err
+          Get-Content rn.log; Get-Content rn.err
+          if ($p.ExitCode -ne 0 -or -not (Test-Path "$root\review_out\smoke_blur.png")) { throw "review render failed (exit $($p.ExitCode))" }
       - name: Zip
         shell: pwsh
         run: Compress-Archive -Path dist\SafeVisionBatch -DestinationPath SafeVisionBatch-Windows.zip

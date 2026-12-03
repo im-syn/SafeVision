@@ -5,7 +5,7 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_all
 
 root = Path(SPECPATH)
-scripts = ["main.py", "video.py", "safeVisionCLI.py", "age_gender_detector.py",
+scripts = ["main.py", "video.py", "safeVisionCLI.py", "review_engine.py", "age_gender_detector.py",
            "object_detector.py", "safevision_utils.py", "marker_export.py", "BlurException.rule"]
 datas = [(str(root / f), ".") for f in scripts]
 for folder in ("Models", "rule_templates", "settings"):
