@@ -1,5 +1,6 @@
 # PyInstaller spec: pyinstaller SafeVisionBatch.spec
-import importlib.util
+# Builds two exes in one folder: SafeVisionBatch.exe (GUI, PyQt5) and
+# SafeVisionEngine.exe (runs the detection scripts; onnxruntime/OpenCV, no Qt).
 from pathlib import Path
 
 root = Path(SPECPATH)
@@ -10,22 +11,27 @@ for folder in ("Models", "rule_templates", "settings"):
     if (root / folder).exists():
         datas.append((str(root / folder), folder))
 
-# onnxruntime is bundled as plain files: PyInstaller's own analysis imports it in a
-# process that already loaded PyQt5, which crashes on Windows. The GUI never imports
-# it itself; the engine scripts (run in separate processes) find it on sys.path.
-ort_spec = importlib.util.find_spec("onnxruntime")
-if ort_spec and ort_spec.submodule_search_locations:
-    datas.append((list(ort_spec.submodule_search_locations)[0], "onnxruntime"))
-
-a = Analysis(
-    ["SafeVisionBatchGUI.py"],
+engine = Analysis(
+    ["engine_runner.py"],
     pathex=[str(root)],
     datas=datas,
-    hiddenimports=["cv2", "numpy", "onnx", "PIL", "flatbuffers", "packaging", "google.protobuf", "tqdm", "colorama",
-                   "ffmpeg", "age_gender_detector", "object_detector",
-                   "safevision_utils", "marker_export"],
-    excludes=["tkinter", "onnxruntime"],
+    hiddenimports=["cv2", "numpy", "onnx", "onnxruntime", "PIL", "tqdm", "colorama", "ffmpeg",
+                   "age_gender_detector", "object_detector", "safevision_utils", "marker_export"],
+    excludes=["tkinter", "PyQt5"],
 )
-pyz = PYZ(a.pure)
-exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="SafeVisionBatch", console=False)
-coll = COLLECT(exe, a.binaries, a.datas, name="SafeVisionBatch")
+gui = Analysis(
+    ["SafeVisionBatchGUI.py"],
+    pathex=[str(root)],
+    excludes=["tkinter", "cv2", "onnx", "onnxruntime", "numpy", "PIL"],
+)
+MERGE((engine, "engine_runner", "SafeVisionEngine"), (gui, "SafeVisionBatchGUI", "SafeVisionBatch"))
+
+engine_pyz = PYZ(engine.pure)
+engine_exe = EXE(engine_pyz, engine.scripts, [], exclude_binaries=True,
+                 name="SafeVisionEngine", console=True)
+gui_pyz = PYZ(gui.pure)
+gui_exe = EXE(gui_pyz, gui.scripts, [], exclude_binaries=True,
+              name="SafeVisionBatch", console=False)
+COLLECT(engine_exe, engine.binaries, engine.datas,
+        gui_exe, gui.binaries, gui.datas,
+        name="SafeVisionBatch")
