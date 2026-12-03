@@ -14,7 +14,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, QProcess, QSettings
+from PyQt5.QtCore import Qt, QProcess, QProcessEnvironment, QSettings
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QGroupBox, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
@@ -22,7 +22,10 @@ from PyQt5.QtWidgets import (
     QVBoxLayout, QWidget, QFormLayout,
 )
 
-APP_DIR = Path(__file__).resolve().parents[2]
+if getattr(sys, "frozen", False):  # PyInstaller build: bundled files live here
+    APP_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+else:
+    APP_DIR = Path(__file__).resolve().parents[2]
 CLI = APP_DIR / "safeVisionCLI.py"
 RULE_DIR = APP_DIR / "rule_templates"
 
@@ -342,11 +345,14 @@ class BatchFolderScanWindow(QMainWindow):
         proc = QProcess(self)
         proc.setWorkingDirectory(str(APP_DIR))
         proc.setProcessChannelMode(QProcess.MergedChannels)
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONUNBUFFERED", "1")
+        proc.setProcessEnvironment(env)
         proc.readyReadStandardOutput.connect(self._read_output)
         proc.finished.connect(self._on_finished)
         proc.errorOccurred.connect(self._on_error)
         self.process = proc
-        proc.start(sys.executable, ["-u"] + args)
+        proc.start(sys.executable, args)
 
     def _read_output(self):
         if self.process:
