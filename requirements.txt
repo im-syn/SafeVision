@@ -9,7 +9,7 @@
 # ===================
 
 # Computer Vision & Image Processing
-opencv-python>=4.5.5
+opencv-python>=4.5.5,<5  # OpenCV 5 removed cv2.CascadeClassifier (needed by age/gender face detection)
 numpy>=1.22.0
 pillow>=9.0.0
 
