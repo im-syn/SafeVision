@@ -20,7 +20,14 @@ def _run_as_interpreter():
         if getattr(sys, name) is None:  # windowed exe with no console
             setattr(sys, name, open(os.devnull, "w"))
     sys.path.insert(0, os.path.dirname(script))
-    runpy.run_path(script, run_name="__main__")
+    try:
+        runpy.run_path(script, run_name="__main__")
+    except SystemExit:
+        raise
+    except BaseException:  # a windowed exe would otherwise swallow this in a dialog
+        import traceback
+        traceback.print_exc()
+        sys.exit(1)
     sys.exit(0)
 
 
