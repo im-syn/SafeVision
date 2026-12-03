@@ -10,11 +10,13 @@ if you had run ``safeVisionCLI.py process <file>`` yourself.
 """
 
 import csv
+import hashlib
 import sys
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-from PyQt5.QtCore import Qt, QProcess, QProcessEnvironment, QSettings
+from PyQt5.QtCore import Qt, QProcess, QProcessEnvironment, QSettings, QThread, pyqtSignal
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QGroupBox, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
@@ -34,6 +36,58 @@ RULE_DIR = APP_DIR / "rule_templates"
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".wmv", ".m4v", ".webm"}
+
+AGE_MODEL_PATH = APP_DIR / "Models" / "onnx-communityage-gender-prediction-ONNX.onnx"
+AGE_MODEL_URL = "https://huggingface.co/onnx-community/age-gender-prediction-ONNX/resolve/main/onnx/model.onnx"
+AGE_MODEL_SHA256 = "0c35c868ea8ffba6d5fe727c1a6b82d9da600e690342d58ca268270560e28304"
+AGE_MODEL_SIZE = 344969849
+
+
+class ModelDownloader(QThread):
+    """Downloads a model file, verifies its SHA-256, then moves it into place."""
+
+    progress = pyqtSignal(int, int)   # bytes done, bytes total
+    finished_ok = pyqtSignal()
+    failed = pyqtSignal(str)
+
+    def __init__(self, url, dest, sha256, parent=None):
+        super().__init__(parent)
+        self.url, self.dest, self.sha256 = url, Path(dest), sha256.lower()
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        tmp = self.dest.with_suffix(self.dest.suffix + ".part")
+        try:
+            self.dest.parent.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha256()
+            req = urllib.request.Request(self.url, headers={"User-Agent": "SafeVisionBatchGUI"})
+            with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as out:
+                total = int(resp.headers.get("Content-Length") or 0)
+                done = 0
+                while True:
+                    chunk = resp.read(1024 * 256)
+                    if not chunk:
+                        break
+                    if self._cancel:
+                        raise RuntimeError("Download cancelled")
+                    out.write(chunk)
+                    digest.update(chunk)
+                    done += len(chunk)
+                    self.progress.emit(done, total)
+            if digest.hexdigest() != self.sha256:
+                raise RuntimeError("Checksum mismatch - the downloaded file was discarded.")
+            tmp.replace(self.dest)
+            self.finished_ok.emit()
+        except Exception as exc:  # noqa: BLE001 - report any failure to the UI
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            self.failed.emit(str(exc))
+
 
 COL_CHECK, COL_FILE, COL_TYPE, COL_SIZE, COL_STATUS = range(5)
 HEADERS = ["", "File", "Type", "Size", "Status"]
@@ -111,6 +165,29 @@ class BatchFolderScanWindow(QMainWindow):
                 self.rule_combo.addItem(rule.stem, str(rule))
         form.addRow("Rule template", self.rule_combo)
 
+        det_box = QGroupBox("Detectors")
+        det_layout = QVBoxLayout(det_box)
+        self.det_nude = QCheckBox("Nudity / explicit regions")
+        self.det_nude.setChecked(True)
+        self.det_age = QCheckBox("Age / gender estimation (child-protection checks)")
+        self.det_objects = QCheckBox("Safety objects")
+        det_layout.addWidget(self.det_nude)
+        det_layout.addWidget(self.det_age)
+        det_layout.addWidget(self.det_objects)
+        model_row = QHBoxLayout()
+        self.model_label = QLabel()
+        self.model_btn = QPushButton("Download model")
+        self.model_btn.clicked.connect(self.download_age_model)
+        model_row.addWidget(self.model_label, 1)
+        model_row.addWidget(self.model_btn)
+        det_layout.addLayout(model_row)
+        self.model_progress = QProgressBar()
+        self.model_progress.setVisible(False)
+        det_layout.addWidget(self.model_progress)
+        form.addRow(det_box)
+        self.downloader = None
+        self._refresh_model_state(initial=True)
+
         self.out_edit = QLineEdit(str(APP_DIR / "output" / "batch"))
         out_browse = QPushButton("...")
         out_browse.setMaximumWidth(32)
@@ -134,7 +211,7 @@ class BatchFolderScanWindow(QMainWindow):
                   self.report_box, self.policy_box, self.underage_box, self.stop_err_box):
             form.addRow(w)
         self.extra_edit = QLineEdit()
-        self.extra_edit.setPlaceholderText("e.g. --detectors nude,age --providers CPUExecutionProvider")
+        self.extra_edit.setPlaceholderText("e.g. --providers CPUExecutionProvider")
         form.addRow("Extra CLI args", self.extra_edit)
         split.addWidget(opts)
 
@@ -197,7 +274,72 @@ class BatchFolderScanWindow(QMainWindow):
     def closeEvent(self, event):
         self._save_settings()
         self.cancel_batch()
+        if self.downloader:
+            self.downloader.cancel()
+            self.downloader.wait(3000)
         super().closeEvent(event)
+
+    # ------------------------------------------------------------- detectors
+    def _refresh_model_state(self, initial=False):
+        present = AGE_MODEL_PATH.exists()
+        self.det_age.setEnabled(present)
+        if initial:
+            self.det_age.setChecked(present)
+        elif present:
+            self.det_age.setChecked(True)
+        else:
+            self.det_age.setChecked(False)
+        self.model_btn.setVisible(not present)
+        if present:
+            self.model_label.setText("Age/gender model: installed")
+        else:
+            self.model_label.setText(f"Age/gender model missing (~{AGE_MODEL_SIZE // (1024 * 1024)} MB)")
+
+    def download_age_model(self):
+        if self.downloader:
+            self.downloader.cancel()
+            return
+        reply = QMessageBox.question(
+            self, "Download age/gender model",
+            f"Download the age/gender ONNX model (~{AGE_MODEL_SIZE // (1024 * 1024)} MB, Apache-2.0)\n"
+            f"from Hugging Face (onnx-community/age-gender-prediction-ONNX)?\n\nSaved to:\n{AGE_MODEL_PATH}")
+        if reply != QMessageBox.Yes:
+            return
+        self.downloader = ModelDownloader(AGE_MODEL_URL, AGE_MODEL_PATH, AGE_MODEL_SHA256, self)
+        self.downloader.progress.connect(self._on_model_progress)
+        self.downloader.finished_ok.connect(lambda: self._on_model_done(None))
+        self.downloader.failed.connect(self._on_model_done)
+        self.model_btn.setText("Cancel download")
+        self.model_progress.setVisible(True)
+        self.model_progress.setValue(0)
+        self.downloader.start()
+
+    def _on_model_progress(self, done, total):
+        total = total or AGE_MODEL_SIZE
+        self.model_progress.setMaximum(total)
+        self.model_progress.setValue(min(done, total))
+
+    def _on_model_done(self, error):
+        self.downloader.wait()
+        self.downloader = None
+        self.model_progress.setVisible(False)
+        self.model_btn.setText("Download model")
+        self._refresh_model_state()
+        if error:
+            self._log(f"Model download failed: {error}")
+            QMessageBox.warning(self, "Download failed", error)
+        else:
+            self._log("Age/gender model downloaded and verified.")
+
+    def selected_detectors(self):
+        names = []
+        if self.det_nude.isChecked():
+            names.append("nude")
+        if self.det_age.isChecked():
+            names += ["age", "gender"]
+        if self.det_objects.isChecked():
+            names.append("objects")
+        return ",".join(names)
 
     # ------------------------------------------------------------ scanning
     def browse_folder(self):
@@ -279,6 +421,9 @@ class BatchFolderScanWindow(QMainWindow):
         if not self.queue:
             QMessageBox.information(self, "Process", "No files selected. Scan a folder and tick some files.")
             return
+        if not self.selected_detectors():
+            QMessageBox.information(self, "Process", "Tick at least one detector.")
+            return
         Path(self.out_edit.text().strip()).mkdir(parents=True, exist_ok=True)
         for row in self.queue:
             self._set_status(row, "Queued")
@@ -307,6 +452,7 @@ class BatchFolderScanWindow(QMainWindow):
         rule = self.rule_combo.currentData()
         if rule:
             args += ["-e", rule]
+        args += ["--detectors", self.selected_detectors()]
         if self.blur_box.isChecked():
             args.append("--blur")
         if kind == "image":

@@ -2,6 +2,11 @@ name: Build Windows app
 
 on:
   workflow_dispatch:
+    inputs:
+      bundle_age_model:
+        description: "Bundle the age/gender model (~330 MB, Apache-2.0) into the app"
+        type: boolean
+        default: true
   push:
     tags: ["v*"]
     branches: [windows-exe-build]
@@ -18,6 +23,23 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install PyQt5 opencv-python-headless numpy pillow onnx "onnxruntime>=1.18,<2" tqdm colorama ffmpeg-python pyinstaller
+      - name: Cache age/gender model
+        if: ${{ github.event.inputs.bundle_age_model != 'false' }}
+        uses: actions/cache@v4
+        with:
+          path: Models/onnx-communityage-gender-prediction-ONNX.onnx
+          key: age-gender-model-0c35c868ea8f
+      - name: Download and verify age/gender model
+        if: ${{ github.event.inputs.bundle_age_model != 'false' }}
+        shell: pwsh
+        run: |
+          $f = "Models\onnx-communityage-gender-prediction-ONNX.onnx"
+          if (-not (Test-Path $f)) {
+            Invoke-WebRequest -Uri "https://huggingface.co/onnx-community/age-gender-prediction-ONNX/resolve/main/onnx/model.onnx" -OutFile $f
+          }
+          $hash = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne "0c35c868ea8ffba6d5fe727c1a6b82d9da600e690342d58ca268270560e28304") { Remove-Item $f; throw "age/gender model checksum mismatch: $hash" }
+          Write-Host "model verified ($hash)"
       - name: Build
         run: pyinstaller SafeVisionBatch.spec --noconfirm
       - name: Smoke test (exe acts as interpreter and processes an image)
@@ -32,7 +54,9 @@ jobs:
           $p = Start-Process $exe -ArgumentList "$root\diag.py" -Wait -PassThru -NoNewWindow -RedirectStandardOutput diag.log -RedirectStandardError diag.err
           Get-Content diag.log; Get-Content diag.err
           if ($p.ExitCode -ne 0) { throw "import diagnostic failed (exit $($p.ExitCode))" }
-          $p = Start-Process $exe -ArgumentList "$int\safeVisionCLI.py","process","$root\smoke.jpg","-o","$root\smoke_out.jpg","--detectors","nude" -Wait -PassThru -NoNewWindow -RedirectStandardOutput smoke.log -RedirectStandardError smoke.err
+          $det = if (Test-Path "$int\Models\onnx-communityage-gender-prediction-ONNX.onnx") { "nude,age,gender" } else { "nude" }
+          Write-Host "smoke test detectors: $det"
+          $p = Start-Process $exe -ArgumentList "$int\safeVisionCLI.py","process","$root\smoke.jpg","-o","$root\smoke_out.jpg","--detectors",$det -Wait -PassThru -NoNewWindow -RedirectStandardOutput smoke.log -RedirectStandardError smoke.err
           Get-Content smoke.log; Get-Content smoke.err
           if ($p.ExitCode -ne 0 -or -not (Test-Path "$root\smoke_out.jpg")) { throw "smoke test failed (exit $($p.ExitCode))" }
       - name: Zip
