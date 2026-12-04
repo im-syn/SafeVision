@@ -1,0 +1,92 @@
+name: Build Windows app
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_age_model:
+        description: "Bundle the age/gender model (~330 MB, Apache-2.0) into the app"
+        type: boolean
+        default: true
+  push:
+    tags: ["v*"]
+    branches: [windows-exe-build]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install PyQt5 "opencv-python-headless<5" numpy pillow onnx "onnxruntime>=1.18,<2" tqdm colorama ffmpeg-python pyinstaller
+      - name: Cache age/gender model
+        if: ${{ github.event.inputs.bundle_age_model != 'false' }}
+        uses: actions/cache@v4
+        with:
+          path: Models/onnx-communityage-gender-prediction-ONNX.onnx
+          key: age-gender-model-0c35c868ea8f
+      - name: Download and verify age/gender model
+        if: ${{ github.event.inputs.bundle_age_model != 'false' }}
+        shell: pwsh
+        run: |
+          $f = "Models\onnx-communityage-gender-prediction-ONNX.onnx"
+          if (-not (Test-Path $f)) {
+            Invoke-WebRequest -Uri "https://huggingface.co/onnx-community/age-gender-prediction-ONNX/resolve/main/onnx/model.onnx" -OutFile $f
+          }
+          $hash = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne "0c35c868ea8ffba6d5fe727c1a6b82d9da600e690342d58ca268270560e28304") { Remove-Item $f; throw "age/gender model checksum mismatch: $hash" }
+          Write-Host "model verified ($hash)"
+      - name: Build
+        run: pyinstaller SafeVisionBatch.spec --noconfirm
+      - name: Smoke test (exe acts as interpreter and processes an image)
+        shell: pwsh
+        run: |
+          $root = (Get-Location).Path
+          $exe = "$root\dist\SafeVisionBatch\SafeVisionEngine.exe"
+          $int = "$root\dist\SafeVisionBatch\_internal"
+          if (-not (Test-Path $int)) { $int = "$root\dist\SafeVisionBatch" }
+          python -c "import numpy,cv2; cv2.imwrite(r'$root\smoke.jpg',(numpy.random.rand(240,320,3)*255).astype('uint8'))"
+          Set-Content -Path "$root\diag.py" -Value "import sys, numpy, cv2, onnxruntime, onnx; assert hasattr(cv2, 'CascadeClassifier'), 'cv2 incomplete'; print('imports ok', onnxruntime.__version__, onnxruntime.get_available_providers(), flush=True)"
+          $p = Start-Process $exe -ArgumentList "$root\diag.py" -Wait -PassThru -NoNewWindow -RedirectStandardOutput diag.log -RedirectStandardError diag.err
+          Get-Content diag.log; Get-Content diag.err
+          if ($p.ExitCode -ne 0) { throw "import diagnostic failed (exit $($p.ExitCode))" }
+          $det = if (Test-Path "$int\Models\onnx-communityage-gender-prediction-ONNX.onnx") { "nude,age,gender" } else { "nude" }
+          Write-Host "smoke test detectors: $det"
+          $p = Start-Process $exe -ArgumentList "$int\safeVisionCLI.py","process","$root\smoke.jpg","-o","$root\smoke_out.jpg","--detectors",$det -Wait -PassThru -NoNewWindow -RedirectStandardOutput smoke.log -RedirectStandardError smoke.err
+          Get-Content smoke.log; Get-Content smoke.err
+          if ($p.ExitCode -ne 0 -or -not (Test-Path "$root\smoke_out.jpg")) { throw "smoke test failed (exit $($p.ExitCode))" }
+          # Review mode: analyze must print detections and write nothing; render must write one file.
+          Remove-Item "$root\Logs" -Recurse -Force -ErrorAction SilentlyContinue
+          $before = (Get-ChildItem $int -Recurse -File | Measure-Object).Count
+          $p = Start-Process $exe -ArgumentList "$int\review_engine.py","analyze","-i","$root\smoke.jpg","--detectors",$det -Wait -PassThru -NoNewWindow -RedirectStandardOutput an.log -RedirectStandardError an.err
+          Get-Content an.log; Get-Content an.err
+          if ($p.ExitCode -ne 0 -or -not (Select-String -Path an.log -Pattern "@@SV_RESULT_BEGIN@@" -Quiet)) { throw "review analyze failed (exit $($p.ExitCode))" }
+          $after = (Get-ChildItem $int -Recurse -File | Measure-Object).Count
+          if ($after -ne $before) { throw "review analyze wrote files ($before -> $after)" }
+          @{ input = "$root\smoke.jpg"; output = "$root\review_out\smoke_blur.png"; regions = @(,@(10,10,80,60)); style = "blur"; blur_strength = 31 } | ConvertTo-Json -Depth 4 | Set-Content "$root\spec.json"
+          $p = Start-Process $exe -ArgumentList "$int\review_engine.py","render","$root\spec.json" -Wait -PassThru -NoNewWindow -RedirectStandardOutput rn.log -RedirectStandardError rn.err
+          Get-Content rn.log; Get-Content rn.err
+          if ($p.ExitCode -ne 0 -or -not (Test-Path "$root\review_out\smoke_blur.png")) { throw "review render failed (exit $($p.ExitCode))" }
+      - name: Zip
+        shell: pwsh
+        run: Compress-Archive -Path dist\SafeVisionBatch -DestinationPath SafeVisionBatch-Windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SafeVisionBatch-Windows
+          path: SafeVisionBatch-Windows.zip
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "build-$env:GITHUB_RUN_NUMBER" }
+          $notes = "Windows build of the SafeVision batch folder scan GUI (commit $($env:GITHUB_SHA.Substring(0,7))). Unzip and run SafeVisionBatch.exe; keep SafeVisionEngine.exe beside it. Includes the Apache-2.0 age/gender model when the build bundled it (see Models/README.md)."
+          $pre = if ($env:GITHUB_REF_TYPE -eq "tag") { "--prerelease=false" } else { "--prerelease=true" }
+          gh release create $tag SafeVisionBatch-Windows.zip --title "SafeVision Batch GUI $tag" --notes $notes --target $env:GITHUB_SHA $pre
